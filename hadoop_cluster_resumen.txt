@@ -1,0 +1,132 @@
+================================================================================
+  MANUAL HADOOP — CLÚSTER MAESTRO-ESCLAVO  |  Cheatsheet de comandos
+  Hadoop 3.3.6 | Xubuntu 24.04 | master + esclavo1
+================================================================================
+
+────────────────────────────────────────────────────────────────────────────────
+FASE 14 — Red: cambiar de NAT a Adaptador Puente (en VirtualBox, ambas VMs)
+────────────────────────────────────────────────────────────────────────────────
+hostname -I
+  → Muestra las IPs de la máquina. Anota la 192.168.x.x de cada VM.
+
+────────────────────────────────────────────────────────────────────────────────
+FASE 15 — Clonar la VM para crear el esclavo (en VirtualBox, maestro apagado)
+────────────────────────────────────────────────────────────────────────────────
+hostname -I
+  → Misma verificación, ahora dentro del esclavo recién clonado.
+
+────────────────────────────────────────────────────────────────────────────────
+FASE 16 — Hostnames y /etc/hosts (ambas máquinas)
+────────────────────────────────────────────────────────────────────────────────
+sudo hostnamectl set-hostname master
+  → Pone el nombre permanente "master" a la VM maestro.
+
+sudo hostnamectl set-hostname esclavo1
+  → Pone el nombre permanente "esclavo1" a la VM esclavo.
+
+sudo nano /etc/hosts
+  → Abre el DNS local. Agregar al final:
+      192.168.1.10   master
+      192.168.1.11   esclavo1
+    (usar las IPs reales de cada VM)
+
+ping -c 3 esclavo1
+  → Desde el maestro: prueba que llega al esclavo (debe dar 0% packet loss).
+
+ping -c 3 master
+  → Desde el esclavo: prueba que llega al maestro (debe dar 0% packet loss).
+
+────────────────────────────────────────────────────────────────────────────────
+FASE 17 — SSH sin contraseña: maestro → esclavo (en el MAESTRO)
+────────────────────────────────────────────────────────────────────────────────
+ssh-copy-id hadoop@esclavo1
+  → Copia la clave pública del maestro al esclavo (pide contraseña una última vez).
+
+ssh esclavo1
+  → Verifica que ya conecta sin pedir contraseña.
+
+exit
+  → Vuelve al terminal del maestro.
+
+────────────────────────────────────────────────────────────────────────────────
+FASE 18 — Limpiar datos del clon (AMBAS máquinas)
+────────────────────────────────────────────────────────────────────────────────
+rm -rf /opt/hadoop/datos/namenode/*
+  → Borra metadatos viejos del NameNode (incluye el Cluster ID anterior).
+
+rm -rf /opt/hadoop/datos/datanode/*
+  → Borra bloques de datos viejos del DataNode.
+
+────────────────────────────────────────────────────────────────────────────────
+FASE 19 — Reconfigurar XMLs para modo clúster (AMBAS máquinas salvo workers)
+────────────────────────────────────────────────────────────────────────────────
+
+  [ core-site.xml ]  /opt/hadoop/etc/hadoop/core-site.xml
+    fs.defaultFS = hdfs://master:9000
+      → Cambia "localhost" por "master": le dice a todos dónde está el NameNode.
+
+  [ hdfs-site.xml ]  /opt/hadoop/etc/hadoop/hdfs-site.xml
+    dfs.replication = 2
+      → Guarda 2 copias de cada bloque (una en cada nodo).
+    dfs.namenode.name.dir = /opt/hadoop/datos/namenode
+      → Carpeta local donde el NameNode guarda sus metadatos.
+    dfs.datanode.data.dir = /opt/hadoop/datos/datanode
+      → Carpeta local donde el DataNode guarda los bloques de datos.
+
+  [ yarn-site.xml ]  /opt/hadoop/etc/hadoop/yarn-site.xml
+    yarn.resourcemanager.hostname = master
+      → Le dice a los NodeManagers a qué máquina reportarse para recibir tareas.
+
+sudo nano /opt/hadoop/etc/hadoop/workers   ← SOLO EN EL MAESTRO
+  → Reemplazar "localhost" por:
+      master
+      esclavo1
+    Lista de nodos donde arrancarán DataNode y NodeManager.
+
+────────────────────────────────────────────────────────────────────────────────
+FASE 20 — Formatear y levantar el clúster (SOLO DESDE EL MAESTRO)
+────────────────────────────────────────────────────────────────────────────────
+hdfs namenode -format
+  → ⚠ Borra todos los metadatos y genera un Cluster ID nuevo. Solo una vez.
+
+start-dfs.sh
+  → Arranca NameNode (local) + DataNode en cada nodo del archivo workers vía SSH.
+
+start-yarn.sh
+  → Arranca ResourceManager (local) + NodeManager en cada worker vía SSH.
+
+────────────────────────────────────────────────────────────────────────────────
+FASE 21 — Verificar y probar el clúster
+────────────────────────────────────────────────────────────────────────────────
+jps
+  → Lista procesos Java activos. En el maestro: NameNode, ResourceManager, etc.
+
+ssh esclavo1 jps
+  → Ejecuta jps en el esclavo de forma remota. Debe mostrar: DataNode, NodeManager.
+
+hadoop jar /opt/hadoop/share/hadoop/mapreduce/hadoop-mapreduce-examples-3.3.6.jar pi 4 10
+  → Prueba real: corre un job MapReduce distribuido entre ambos nodos.
+    "pi" = cálculo de Pi | 4 = mappers | 10 = muestras por mapper.
+
+sudo ufw status
+  → Muestra si el firewall está activo (puede bloquear puertos de Hadoop).
+
+sudo ufw disable
+  → Desactiva el firewall (solo en laboratorio, no en producción).
+
+────────────────────────────────────────────────────────────────────────────────
+INTERFACES WEB (abrir en el navegador desde cualquier PC de la red)
+────────────────────────────────────────────────────────────────────────────────
+http://master:9870  → HDFS UI   — "Live Nodes" debe mostrar 2
+http://master:8088  → YARN UI   — debe listar 2 NodeManagers activos
+http://master:4040  → Spark UI  — jobs en ejecución (cuando uses Spark)
+
+────────────────────────────────────────────────────────────────────────────────
+ERRORES COMUNES
+────────────────────────────────────────────────────────────────────────────────
+"Live Nodes: 0 o 1"          → ufw activo o /etc/hosts mal escrito
+"Incompatible clusterIDs"    → No se limpió la Fase 18 antes de formatear
+"ssh pide contraseña"        → ssh-copy-id falló, repetir Fase 17
+"esclavo no arranca nada"    → "workers" del maestro no tiene "esclavo1"
+
+================================================================================
